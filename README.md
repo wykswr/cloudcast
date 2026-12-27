@@ -148,6 +148,26 @@ Notes:
 - Every AWS/SAM command specifies profile `personal` and region `us-west-2` by default. Frontend configuration is passed to the build without changing local `.env.production`.
 - When it finishes, it prints the CloudFront URL for the hosted frontend.
 
+### Custom domain (optional)
+
+The web app can use a domain whose hosted zone is in Route 53. Request a certificate in `us-east-1` (CloudFront accepts no other region), add the validation CNAME that ACM returns to the hosted zone, and wait until it is issued:
+
+```bash
+aws acm request-certificate --profile personal --region us-east-1 --domain-name cloudcast.example.com --validation-method DNS
+```
+
+Then pass the domain once. Later deploys keep these values:
+
+```bash
+pnpm deploy:stack --parameter-overrides \
+  Env=dev \
+  FrontendDomainName=cloudcast.example.com \
+  FrontendCertificateArn=<certificate ARN> \
+  FrontendHostedZoneId=<hosted zone ID>
+```
+
+The stack creates the DNS records, allows the domain in the API and upload CORS rules, and redirects the CloudFront URL to the domain.
+
 ### Deploy everything or preview commands
 
 ```bash
