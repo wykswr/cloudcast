@@ -23,6 +23,30 @@ Parameters:
     Default: '8'
     AllowedValues: ['4', '8', '16']
     Description: vCPUs per Fargate transcode task. Use 16 for faster encodes, or 4 if the account's Fargate vCPU quota is below 8.
+  FrontendDomainName:
+    Type: String
+    Default: ''
+    Description: Custom domain for the web app. Leave empty to use the CloudFront domain.
+  FrontendCertificateArn:
+    Type: String
+    Default: ''
+    Description: ACM certificate for FrontendDomainName. CloudFront requires it to be in us-east-1.
+  FrontendHostedZoneId:
+    Type: String
+    Default: ''
+    Description: Route 53 hosted zone that receives the FrontendDomainName records.
+
+Rules:
+  CustomDomainParameters:
+    RuleCondition: !Not [!Equals [!Ref FrontendDomainName, '']]
+    Assertions:
+      - Assert: !Not [!Equals [!Ref FrontendCertificateArn, '']]
+        AssertDescription: FrontendCertificateArn is required with FrontendDomainName
+      - Assert: !Not [!Equals [!Ref FrontendHostedZoneId, '']]
+        AssertDescription: FrontendHostedZoneId is required with FrontendDomainName
+
+Conditions:
+  HasCustomDomain: !Not [!Equals [!Ref FrontendDomainName, '']]
 
 Mappings:
   # Fargate task sizes at 2 GB of memory per vCPU.
@@ -63,7 +87,10 @@ Resources:
       Cors:
         AllowMethods: "'OPTIONS, GET, POST, PATCH, DELETE'"
         AllowHeaders: "'Content-Type,Authorization'"
-        AllowOrigin: !Sub "'https://${FrontendCloudFrontDistribution.DomainName}'"
+        AllowOrigin: !If
+          - HasCustomDomain
+          - !Sub "'https://${FrontendDomainName}'"
+          - !Sub "'https://${FrontendCloudFrontDistribution.DomainName}'"
 
   BackendFunction:
     Type: AWS::Serverless::Function
@@ -100,7 +127,10 @@ Resources:
           CLOUDFRONT_DOMAIN: !GetAtt MediaCloudFrontDistribution.DomainName
           CLOUDFRONT_KEY_ID: !GetAtt MediaCloudFrontPublicKey.Id
           CLOUDFRONT_PRIVATE_KEY_SSM_NAME: !Ref CloudFrontPrivateKeySsmName
-          CORS_ALLOW_ORIGINS: !Sub "https://${FrontendCloudFrontDistribution.DomainName}"
+          CORS_ALLOW_ORIGINS: !If
+            - HasCustomDomain
+            - !Sub "https://${FrontendDomainName}"
+            - !Sub "https://${FrontendCloudFrontDistribution.DomainName}"
       Events:
         Root:
           Type: Api
@@ -151,7 +181,10 @@ Resources:
             AllowedMethods: ["PUT", "POST", "GET", "HEAD"]
             AllowedOrigins:
               - !Ref CorsAllowOrigin
-              - !Sub "https://${FrontendCloudFrontDistribution.DomainName}"
+              - !If
+                - HasCustomDomain
+                - !Sub "https://${FrontendDomainName}"
+                - !Sub "https://${FrontendCloudFrontDistribution.DomainName}"
             ExposedHeaders: ["ETag"]
             MaxAge: 3000
       NotificationConfiguration:
@@ -576,10 +609,68 @@ Resources:
         SigningBehavior: always
         SigningProtocol: sigv4
 
+  # Sends other hostnames to the custom domain (the API only allows that origin), and serves
+  # index.html for client-side routes such as /watch/{id}, which are not objects in S3.
+  FrontendViewerRequestFunction:
+    Type: AWS::CloudFront::Function
+    Properties:
+      Name: !Sub "cloudcast-frontend-${Env}"
+      AutoPublish: true
+      FunctionConfig:
+        Comment: Canonical host redirect and single-page app routing
+        Runtime: cloudfront-js-2.0
+      FunctionCode: !Sub |
+        function handler(event) {
+          var request = event.request
+          var domain = '${FrontendDomainName}'
+          if (domain && request.headers.host.value !== domain) {
+            return {
+              statusCode: 302,
+              statusDescription: 'Found',
+              headers: { location: { value: 'https://' + domain + request.uri } },
+            }
+          }
+          if (!request.uri.split('/').pop().includes('.')) request.uri = '/index.html'
+          return request
+        }
+
+  FrontendDnsRecordA:
+    Type: AWS::Route53::RecordSet
+    Condition: HasCustomDomain
+    Properties:
+      HostedZoneId: !Ref FrontendHostedZoneId
+      Name: !Ref FrontendDomainName
+      Type: A
+      AliasTarget:
+        DNSName: !GetAtt FrontendCloudFrontDistribution.DomainName
+        HostedZoneId: Z2FDTNDATAQYW2 # Fixed zone ID of all CloudFront distributions
+
+  FrontendDnsRecordAAAA:
+    Type: AWS::Route53::RecordSet
+    Condition: HasCustomDomain
+    Properties:
+      HostedZoneId: !Ref FrontendHostedZoneId
+      Name: !Ref FrontendDomainName
+      Type: AAAA
+      AliasTarget:
+        DNSName: !GetAtt FrontendCloudFrontDistribution.DomainName
+        HostedZoneId: Z2FDTNDATAQYW2
+
   FrontendCloudFrontDistribution:
     Type: AWS::CloudFront::Distribution
     Properties:
       DistributionConfig:
+        Aliases: !If
+          - HasCustomDomain
+          - [!Ref FrontendDomainName]
+          - !Ref AWS::NoValue
+        ViewerCertificate: !If
+          - HasCustomDomain
+          - AcmCertificateArn: !Ref FrontendCertificateArn
+            SslSupportMethod: sni-only
+            MinimumProtocolVersion: TLSv1.2_2021
+          - !Ref AWS::NoValue
+        IPV6Enabled: true
         Origins:
           - DomainName: !GetAtt FrontendBucket.RegionalDomainName
             Id: frontendS3Origin
@@ -598,6 +689,9 @@ Resources:
             - GET
             - HEAD
           TargetOriginId: frontendS3Origin
+          FunctionAssociations:
+            - EventType: viewer-request
+              FunctionARN: !GetAtt FrontendViewerRequestFunction.FunctionARN
           ForwardedValues:
             QueryString: false
             Cookies:
@@ -618,6 +712,12 @@ Outputs:
   FrontendCloudFrontDistributionDomainName:
     Description: CloudFront Distribution Domain Name for accessing web front end
     Value: !GetAtt FrontendCloudFrontDistribution.DomainName
+  FrontendUrl:
+    Description: URL of the web app
+    Value: !If
+      - HasCustomDomain
+      - !Sub "https://${FrontendDomainName}"
+      - !Sub "https://${FrontendCloudFrontDistribution.DomainName}"
   FrontendBucketName:
     Description: S3 Bucket for hosting web frontend
     Value: !Ref FrontendBucket
